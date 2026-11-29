@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "966648308769",
+    "project_id": "borrowback-135",
+    "storage_bucket": "borrowback-135.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:966648308769:android:52a1c2d6507df223c02f60",
+        "android_client_info": {
+          "package_name": "com.example.borrowback"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBxIoPOp8bMlhHpY3kSTXCebfZApEQdJKo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
