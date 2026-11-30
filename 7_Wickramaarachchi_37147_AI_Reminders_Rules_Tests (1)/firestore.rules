@@ -1,0 +1,338 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures:
+    //
+    // Collection: users
+    // Document ID: {userId} (matches Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable, 1..128 chars, must equal userId)
+    //   - name: string (required, 1..100 chars)
+    //   - email: string (required, valid email format, <= 254 chars)
+    //   - indexNumber: string or null (optional, <= 50 chars)
+    //   - createdAt: timestamp (required, immutable)
+    // Note: Contains PII (email, indexNumber), so read access is strictly
+    // restricted to the document owner. Owner/borrower display names are
+    // denormalized onto loan documents.
+    //
+    // Collection: items
+    // Document ID: {itemId}
+    // Fields:
+    //   - id: string (required, immutable, 1..128 chars, must equal itemId)
+    //   - ownerId: string (required, immutable, 1..128 chars, must equal auth.uid)
+    //   - name: string (required, 1..100 chars)
+    //   - description: string (required, 0..500 chars)
+    //   - conditionNotes: string (required, 0..300 chars)
+    //   - photoUrl: string (required, '' or http/https URL, <= 2048 chars)
+    //   - createdAt: timestamp (required, immutable)
+    //
+    // Collection: loans
+    // Document ID: {loanId}
+    // Fields:
+    //   - id: string (required, immutable, 1..128 chars, must equal loanId)
+    //   - itemId: string (required, immutable, 1..128 chars)
+    //   - itemName: string (required, 1..100 chars)
+    //   - itemPhotoUrl: string (optional, '' or http/https URL, <= 2048 chars)
+    //   - conditionNotes: string (optional, 0..300 chars)
+    //   - ownerId: string (required, immutable, 1..128 chars)
+    //   - ownerName: string (required, 1..100 chars)
+    //   - borrowerId: string or null (optional/empty until QR handover, <= 128 chars)
+    //   - borrowerName: string or null (optional/empty until QR handover, <= 100 chars)
+    //   - status: string (required, 'pending_handover' | 'active' | 'return_pending' | 'returned')
+    //   - dueDate: timestamp (required)
+    //   - createdAt: timestamp (required, immutable)
+    //   - returnedAt: timestamp or null (optional)
+    //
+    // Subcollection: loans/{loanId}/extensionRequests
+    // Document ID: {requestId}
+    // Fields:
+    //   - id: string (required, immutable, 1..128 chars, must equal requestId)
+    //   - loanId: string (required, immutable, 1..128 chars, must equal parent loanId)
+    //   - requesterId: string (required, immutable, 1..128 chars, must equal borrowerId)
+    //   - requestedDueDate: timestamp (required)
+    //   - reason: string (required, 1..500 chars)
+    //   - status: string (required, 'pending' | 'approved' | 'declined')
+    //   - createdAt: timestamp (required, immutable)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() <= 2048 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(['uid', 'name', 'email', 'indexNumber', 'createdAt']) &&
+        hasRequiredFields(['uid', 'name', 'email', 'createdAt']) &&
+        isNonEmptyString(data.uid, 128) &&
+        isNonEmptyString(data.name, 100) &&
+        isValidEmail(data.email) &&
+        (!('indexNumber' in data) || data.indexNumber == null || isBoundedString(data.indexNumber, 50)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidItem(data) {
+      return hasOnlyAllowedFields(['id', 'ownerId', 'name', 'description', 'conditionNotes', 'photoUrl', 'createdAt']) &&
+        hasRequiredFields(['id', 'ownerId', 'name', 'description', 'conditionNotes', 'photoUrl', 'createdAt']) &&
+        isNonEmptyString(data.id, 128) &&
+        isNonEmptyString(data.ownerId, 128) &&
+        isNonEmptyString(data.name, 100) &&
+        isBoundedString(data.description, 500) &&
+        isBoundedString(data.conditionNotes, 300) &&
+        data.photoUrl is string &&
+        data.photoUrl.size() <= 2048 &&
+        (data.photoUrl == '' || isValidUrl(data.photoUrl)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidLoan(data) {
+      return hasOnlyAllowedFields([
+          'id', 'itemId', 'itemName', 'itemPhotoUrl', 'conditionNotes',
+          'ownerId', 'ownerName', 'borrowerId', 'borrowerName',
+          'status', 'dueDate', 'createdAt', 'returnedAt'
+        ]) &&
+        hasRequiredFields([
+          'id', 'itemId', 'itemName', 'ownerId', 'ownerName',
+          'status', 'dueDate', 'createdAt'
+        ]) &&
+        isNonEmptyString(data.id, 128) &&
+        isNonEmptyString(data.itemId, 128) &&
+        isNonEmptyString(data.itemName, 100) &&
+        (!('itemPhotoUrl' in data) || (
+          data.itemPhotoUrl is string &&
+          data.itemPhotoUrl.size() <= 2048 &&
+          (data.itemPhotoUrl == '' || isValidUrl(data.itemPhotoUrl))
+        )) &&
+        (!('conditionNotes' in data) || isBoundedString(data.conditionNotes, 300)) &&
+        isNonEmptyString(data.ownerId, 128) &&
+        isNonEmptyString(data.ownerName, 100) &&
+        (!('borrowerId' in data) || data.borrowerId == null || isBoundedString(data.borrowerId, 128)) &&
+        (!('borrowerName' in data) || data.borrowerName == null || isBoundedString(data.borrowerName, 100)) &&
+        data.status in ['pending_handover', 'active', 'return_pending', 'returned'] &&
+        data.dueDate is timestamp &&
+        data.createdAt is timestamp &&
+        (!('returnedAt' in data) || data.returnedAt == null || data.returnedAt is timestamp);
+    }
+
+    function isValidExtensionRequest(data) {
+      return hasOnlyAllowedFields(['id', 'loanId', 'requesterId', 'requestedDueDate', 'reason', 'status', 'createdAt']) &&
+        hasRequiredFields(['id', 'loanId', 'requesterId', 'requestedDueDate', 'reason', 'status', 'createdAt']) &&
+        isNonEmptyString(data.id, 128) &&
+        isNonEmptyString(data.loanId, 128) &&
+        isNonEmptyString(data.requesterId, 128) &&
+        data.requestedDueDate is timestamp &&
+        isNonEmptyString(data.reason, 500) &&
+        data.status in ['pending', 'approved', 'declined'] &&
+        data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Default Deny
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Users Collection
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.uid == userId;
+
+      allow update: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Items Collection
+    // ===============================================================
+
+    match /items/{itemId} {
+      // Allow authenticated users to fetch a specific item by ID (e.g. via QR scan),
+      // while restricting collection list queries to the item's owner.
+      allow get: if isAuthenticated();
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isAuthenticated() &&
+        isValidItem(request.resource.data) &&
+        request.resource.data.id == itemId &&
+        request.resource.data.ownerId == request.auth.uid;
+
+      allow update: if isAuthenticated() &&
+        resource.data.ownerId == request.auth.uid &&
+        isValidItem(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'ownerId', 'createdAt']);
+
+      allow delete: if isAuthenticated() &&
+        resource.data.ownerId == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Loans Collection & Extension Requests Subcollection
+    // ===============================================================
+
+    match /loans/{loanId} {
+      function isLoanParticipant(loanData) {
+        return loanData.ownerId == request.auth.uid ||
+          loanData.borrowerId == request.auth.uid;
+      }
+
+      function isPendingUnclaimedLoan(loanData) {
+        return loanData.status == 'pending_handover' &&
+          (!('borrowerId' in loanData) || loanData.borrowerId == '' || loanData.borrowerId == null);
+      }
+
+      function isBorrowerClaimingLoan() {
+        return isPendingUnclaimedLoan(resource.data) &&
+          request.resource.data.borrowerId == request.auth.uid &&
+          request.resource.data.status == 'active' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['borrowerId', 'borrowerName', 'status']);
+      }
+
+      function isBorrowerMarkingReturn() {
+        return resource.data.borrowerId == request.auth.uid &&
+          resource.data.status == 'active' &&
+          request.resource.data.status == 'return_pending' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+      }
+
+      function isOwnerConfirmingReturn() {
+        return resource.data.ownerId == request.auth.uid &&
+          resource.data.status == 'return_pending' &&
+          request.resource.data.status == 'returned' &&
+          request.resource.data.returnedAt is timestamp &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'returnedAt']);
+      }
+
+      function isOwnerUpdatingDueDate() {
+        return resource.data.ownerId == request.auth.uid &&
+          resource.data.status == 'active' &&
+          request.resource.data.status == 'active' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dueDate']);
+      }
+
+      // Participants can get and list their loans; signed-in borrowers scanning
+      // a QR code can fetch a specific unclaimed pending_handover loan by ID.
+      allow get: if isAuthenticated() &&
+        (isLoanParticipant(resource.data) || isPendingUnclaimedLoan(resource.data));
+      allow list: if isAuthenticated() && isLoanParticipant(resource.data);
+
+      allow create: if isAuthenticated() &&
+        isValidLoan(request.resource.data) &&
+        request.resource.data.id == loanId &&
+        request.resource.data.ownerId == request.auth.uid &&
+        isPendingUnclaimedLoan(request.resource.data) &&
+        (!('returnedAt' in request.resource.data) || request.resource.data.returnedAt == null);
+
+      allow update: if isAuthenticated() &&
+        isValidLoan(request.resource.data) &&
+        areImmutableFieldsUnchanged(['id', 'itemId', 'ownerId', 'createdAt']) &&
+        (
+          isBorrowerClaimingLoan() ||
+          isBorrowerMarkingReturn() ||
+          isOwnerConfirmingReturn() ||
+          isOwnerUpdatingDueDate()
+        );
+
+      // Preserve loan history; only allow owner to cancel before handover.
+      allow delete: if isAuthenticated() &&
+        resource.data.ownerId == request.auth.uid &&
+        resource.data.status == 'pending_handover';
+
+      match /extensionRequests/{requestId} {
+        function parentLoanExists() {
+          return exists(/databases/$(database)/documents/loans/$(loanId));
+        }
+
+        function getParentLoan() {
+          return get(/databases/$(database)/documents/loans/$(loanId)).data;
+        }
+
+        allow read: if isAuthenticated() &&
+          parentLoanExists() &&
+          (
+            getParentLoan().ownerId == request.auth.uid ||
+            getParentLoan().borrowerId == request.auth.uid
+          );
+
+        allow create: if isAuthenticated() &&
+          parentLoanExists() &&
+          getParentLoan().borrowerId == request.auth.uid &&
+          getParentLoan().status == 'active' &&
+          isValidExtensionRequest(request.resource.data) &&
+          request.resource.data.id == requestId &&
+          request.resource.data.loanId == loanId &&
+          request.resource.data.requesterId == request.auth.uid &&
+          request.resource.data.status == 'pending';
+
+        allow update: if isAuthenticated() &&
+          parentLoanExists() &&
+          getParentLoan().ownerId == request.auth.uid &&
+          isValidExtensionRequest(request.resource.data) &&
+          resource.data.status == 'pending' &&
+          request.resource.data.status in ['approved', 'declined'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+
+        allow delete: if false;
+      }
+    }
+  }
+}
